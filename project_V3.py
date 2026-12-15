@@ -1,18 +1,24 @@
 import streamlit as st
 import pandas as pd
 import json
-import os
 from datetime import datetime, date
+from supabase import create_client, Client
 
 # --- 系統基本設定 ---
 st.set_page_config(page_title="外籍同仁派工與支援調度系統", page_icon="👷", layout="wide")
-DATA_FILE = "work_schedule.json"
 
-# 🔐 人資管理員密碼設定（可依需求自行修改）
-HR_PASSWORD = "gks123456"
+# 從 Streamlit Secrets 讀取敏感設定
+HR_PASSWORD = st.secrets.get("HR_PASSWORD", "hr1234")
 
-# 預設名單與 30 分鐘時段設定 (08:00 ~ 17:30，每格代表該時間起算 30 分鐘，17:00 即為 17:00-17:30)
-DEFAULT_WORKERS = ["溫蒂", "同仁 B", "同仁 C"]
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
+
+supabase = init_supabase()
+
+# 30 分鐘時段設定 (08:00 ~ 17:30，每格代表該時間起算 30 分鐘，17:00 即為 17:00-17:30)
 TIME_SLOTS = [
     "08:00", "08:30", "09:00", "09:30", "10:00", "10:30",
     "11:00", "11:30", "12:00", "12:30", "13:00", "13:30",
@@ -20,7 +26,7 @@ TIME_SLOTS = [
     "17:00"
 ]
 
-# 輔助函式：將連續的 30 分鐘時段合併顯示為起訖時間 (例如 ["17:00"] -> "17:00-17:30")
+# 輔助函式：將連續的 30 分鐘時段合併顯示為起訖時間
 def format_slot_range(slots):
     if not slots:
         return ""
@@ -54,41 +60,29 @@ def format_slot_range(slots):
         formatted.append(f"{start_str}-{end_str}")
     return ", ".join(formatted)
 
-# --- JSON 資料讀寫核心函式（含舊版格式自動相容） ---
-def load_data():
-    if not os.path.exists(DATA_FILE):
-        default_data = {
-            "workers": DEFAULT_WORKERS,
-            "tasks": []
-        }
-        save_data(default_data)
-        return default_data
+# --- Supabase 資料庫讀寫函式 ---
+def get_workers():
+    res = supabase.table("workers").select("name").order("id").execute()
+    return [row["name"] for row in res.data]
 
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        loaded = json.load(f)
+def get_tasks_by_date(date_str):
+    res = supabase.table("tasks").select("*").eq("date", date_str).execute()
+    return res.data
 
-    # 自動轉換舊版單數 "slot" 格式為新版複數 "slots" 列表，避免 KeyError
-    migrated = False
-    for t in loaded.get("tasks", []):
-        if "slots" not in t:
-            old_slot = t.pop("slot", None)
-            t["slots"] = [old_slot] if old_slot in TIME_SLOTS else []
-            migrated = True
-
-    if migrated:
-        save_data(loaded)
-
-    return loaded
-
-def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-
-data = load_data()
+def get_all_data_for_backup():
+    w_res = supabase.table("workers").select("name").order("id").execute()
+    t_res = supabase.table("tasks").select("id, date, worker, slots, type, dept, location").execute()
+    return {
+        "workers": [r["name"] for r in w_res.data],
+        "tasks": t_res.data
+    }
 
 # 初始化登入狀態
 if "is_hr" not in st.session_state:
     st.session_state.is_hr = False
+
+# 讀取目前人員名單
+workers_list = get_workers()
 
 # --- 側邊欄：人資權限驗證與系統設定 ---
 with st.sidebar:
@@ -112,43 +106,50 @@ with st.sidebar:
         st.header("⚙️ 人員名單管理")
         new_worker = st.text_input("新增外籍同仁姓名", placeholder="例如：瑪麗")
         if st.button("➕ 加入名單", use_container_width=True):
-            if new_worker and new_worker not in data["workers"]:
-                data["workers"].append(new_worker)
-                save_data(data)
+            if new_worker and new_worker not in workers_list:
+                supabase.table("workers").insert({"name": new_worker}).execute()
                 st.success(f"已新增：{new_worker}")
                 st.rerun()
-            elif new_worker in data["workers"]:
+            elif new_worker in workers_list:
                 st.warning("該同仁已在名單中")
 
-        if data["workers"]:
-            remove_worker = st.selectbox("移除離職或調動人員", ["(請選擇)"] + data["workers"])
+        if workers_list:
+            remove_worker = st.selectbox("移除離職或調動人員", ["(請選擇)"] + workers_list)
             if remove_worker != "(請選擇)" and st.button("🗑️ 確認移除", use_container_width=True):
-                data["workers"].remove(remove_worker)
-                save_data(data)
+                supabase.table("workers").delete().eq("name", remove_worker).execute()
                 st.rerun()
 
         st.divider()
-        st.subheader("💾 JSON 資料備份與還原")
-        json_str = json.dumps(data, ensure_ascii=False, indent=4)
-        st.download_button(
-            label="📥 匯出排程 JSON 備份",
-            data=json_str,
-            file_name=f"schedule_backup_{date.today()}.json",
-            mime="application/json",
-            use_container_width=True
-        )
-        uploaded_file = st.file_uploader("📤 匯入 JSON 還原資料", type=["json"])
+        st.subheader("💾 資料庫 JSON 備份與還原")
+        if st.button("產生最新 JSON 備份檔", use_container_width=True):
+            backup_data = get_all_data_for_backup()
+            json_str = json.dumps(backup_data, ensure_ascii=False, indent=4)
+            st.download_button(
+                label="📥 點此下載 JSON 備份",
+                data=json_str,
+                file_name=f"supabase_backup_{date.today()}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+
+        uploaded_file = st.file_uploader("📤 匯入舊版 JSON 至資料庫", type=["json"])
         if uploaded_file is not None:
             try:
                 imported_data = json.load(uploaded_file)
                 if "workers" in imported_data and "tasks" in imported_data:
-                    save_data(imported_data)
-                    st.success("資料還原成功！")
+                    # 寫入不存在的人員
+                    for w in imported_data["workers"]:
+                        if w not in workers_list:
+                            supabase.table("workers").insert({"name": w}).execute()
+                    # 寫入任務（upsert 避免主鍵衝突）
+                    if imported_data["tasks"]:
+                        supabase.table("tasks").upsert(imported_data["tasks"]).execute()
+                    st.success("資料已成功同步至雲端資料庫！")
                     st.rerun()
                 else:
                     st.error("JSON 格式不符。")
             except Exception as e:
-                st.error(f"讀取失敗：{e}")
+                st.error(f"匯入失敗：{e}")
 
 # --- 主畫面標題與日期選擇 ---
 st.title("👷 外籍同仁每日派工與支援調度看板")
@@ -158,11 +159,11 @@ with col_date:
     selected_date = st.date_input("📅 選擇檢視 / 派工日期", value=date.today())
 date_str = selected_date.strftime("%Y-%m-%d")
 
-# 篩選當日任務
-today_tasks = [t for t in data["tasks"] if t["date"] == date_str]
+# 從資料庫撈取當日任務
+today_tasks = get_tasks_by_date(date_str)
 busy_slots = sum(len(t.get("slots", [])) for t in today_tasks)
 
-col_stat1.metric("總人力人數", f"{len(data['workers'])} 人")
+col_stat1.metric("總人力人數", f"{len(workers_list)} 人")
 col_stat2.metric("已排定時數", f"{busy_slots * 0.5:g} 小時")
 
 st.divider()
@@ -174,7 +175,7 @@ st.subheader(f"📊 {date_str} 人力狀態與空檔一覽表（每格 30 分鐘
 st.caption("💡 綠色「可支援」代表該時段尚未安排工作，各單位可直接申請支援（表格可左右滑動檢視全天時段）。")
 
 matrix_data = []
-for worker in data["workers"]:
+for worker in workers_list:
     row = {"外籍同仁": worker}
     worker_tasks = [t for t in today_tasks if t["worker"] == worker]
 
@@ -219,16 +220,15 @@ sorted_tasks = sorted(
 )
 
 if st.session_state.is_hr:
-    # --- 人資管理模式：左側排班表單，右側可刪除明細 ---
     col_form, col_list = st.columns([1.1, 1.1])
 
     with col_form:
         st.subheader("📝 新增工作指派 / 支援登記（人資專用）")
 
-        if not data["workers"]:
+        if not workers_list:
             st.warning("請先於左側新增同仁名單。")
         else:
-            f_worker = st.selectbox("1️⃣ 選擇指派對象", data["workers"])
+            f_worker = st.selectbox("1️⃣ 選擇指派對象", workers_list)
 
             occupied_slots = set()
             for t in today_tasks:
@@ -238,8 +238,8 @@ if st.session_state.is_hr:
             st.markdown(f"**2️⃣ 點選 {f_worker} 的工作時段**（反灰代表已有工作，無法點選）：")
 
             selected_slots = []
-            morning_slots = TIME_SLOTS[:8]   # 08:00 - 11:30 (代表 08:00-12:00)
-            afternoon_slots = TIME_SLOTS[8:] # 12:00 - 17:00 (代表 12:00-17:30)
+            morning_slots = TIME_SLOTS[:8]   # 08:00 - 11:30
+            afternoon_slots = TIME_SLOTS[8:] # 12:00 - 17:00
 
             st.caption("☀️ 上午時段 (08:00 - 12:00)")
             cols_am = st.columns(4)
@@ -270,8 +270,15 @@ if st.session_state.is_hr:
                     elif not f_location:
                         st.error("請填寫作業地點或內容說明！")
                     else:
-                        if any(s in occupied_slots for s in selected_slots):
-                            st.error("部分勾選時段已被佔用，請重新確認。")
+                        # 寫入前即時向資料庫再查一次，防止多人同時操作衝突
+                        latest_tasks = get_tasks_by_date(date_str)
+                        latest_occupied = set()
+                        for t in latest_tasks:
+                            if t["worker"] == f_worker:
+                                latest_occupied.update(t.get("slots", []))
+
+                        if any(s in latest_occupied for s in selected_slots):
+                            st.error("部分勾選時段剛剛已被其他管理員排定，請重新整理確認。")
                         else:
                             new_task = {
                                 "id": datetime.now().strftime("%Y%m%d%H%M%S%f"),
@@ -282,9 +289,8 @@ if st.session_state.is_hr:
                                 "dept": f_dept if f_dept else "廠務管理",
                                 "location": f_location
                             }
-                            data["tasks"].append(new_task)
-                            save_data(data)
-                            st.success("派工已成功更新！")
+                            supabase.table("tasks").insert(new_task).execute()
+                            st.success("派工已成功寫入雲端資料庫！")
                             st.rerun()
 
     with col_list:
@@ -302,12 +308,10 @@ if st.session_state.is_hr:
                         st.write(f"單位：{t['dept']} ｜ 內容：{t['location']}")
                     with c2:
                         if st.button("取消任務", key=f"del_{t['id']}", use_container_width=True):
-                            data["tasks"] = [item for item in data["tasks"] if item["id"] != t["id"]]
-                            save_data(data)
+                            supabase.table("tasks").delete().eq("id", t["id"]).execute()
                             st.rerun()
 
 else:
-    # --- 一般同仁檢視模式：僅顯示唯讀的當日任務明細 ---
     st.subheader("📋 當日已排定任務明細")
     if not sorted_tasks:
         st.info(f"{date_str} 目前尚無任何派工紀錄，全員皆可支援。")
