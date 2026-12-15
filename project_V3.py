@@ -1,0 +1,320 @@
+import streamlit as st
+import pandas as pd
+import json
+import os
+from datetime import datetime, date
+
+# --- 系統基本設定 ---
+st.set_page_config(page_title="外籍同仁派工與支援調度系統", page_icon="👷", layout="wide")
+DATA_FILE = "work_schedule.json"
+
+# 🔐 人資管理員密碼設定（可依需求自行修改）
+HR_PASSWORD = "gks123456"
+
+# 預設名單與 30 分鐘時段設定 (08:00 ~ 17:30，每格代表該時間起算 30 分鐘，17:00 即為 17:00-17:30)
+DEFAULT_WORKERS = ["溫蒂", "同仁 B", "同仁 C"]
+TIME_SLOTS = [
+    "08:00", "08:30", "09:00", "09:30", "10:00", "10:30",
+    "11:00", "11:30", "12:00", "12:30", "13:00", "13:30",
+    "14:00", "14:30", "15:00", "15:30", "16:00", "16:30",
+    "17:00"
+]
+
+# 輔助函式：將連續的 30 分鐘時段合併顯示為起訖時間 (例如 ["17:00"] -> "17:00-17:30")
+def format_slot_range(slots):
+    if not slots:
+        return ""
+    valid_slots = [s for s in slots if s in TIME_SLOTS]
+    if not valid_slots:
+        return ""
+    sorted_s = sorted(valid_slots, key=lambda x: TIME_SLOTS.index(x))
+    ranges = []
+    start_idx = TIME_SLOTS.index(sorted_s[0])
+    prev_idx = start_idx
+
+    for s in sorted_s[1:]:
+        curr_idx = TIME_SLOTS.index(s)
+        if curr_idx == prev_idx + 1:
+            prev_idx = curr_idx
+        else:
+            ranges.append((start_idx, prev_idx))
+            start_idx = curr_idx
+            prev_idx = curr_idx
+    ranges.append((start_idx, prev_idx))
+
+    formatted = []
+    for s_i, e_i in ranges:
+        start_str = TIME_SLOTS[s_i]
+        end_h, end_m = map(int, TIME_SLOTS[e_i].split(":"))
+        end_m += 30
+        if end_m == 60:
+            end_h += 1
+            end_m = 0
+        end_str = f"{end_h:02d}:{end_m:02d}"
+        formatted.append(f"{start_str}-{end_str}")
+    return ", ".join(formatted)
+
+# --- JSON 資料讀寫核心函式（含舊版格式自動相容） ---
+def load_data():
+    if not os.path.exists(DATA_FILE):
+        default_data = {
+            "workers": DEFAULT_WORKERS,
+            "tasks": []
+        }
+        save_data(default_data)
+        return default_data
+
+    with open(DATA_FILE, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+
+    # 自動轉換舊版單數 "slot" 格式為新版複數 "slots" 列表，避免 KeyError
+    migrated = False
+    for t in loaded.get("tasks", []):
+        if "slots" not in t:
+            old_slot = t.pop("slot", None)
+            t["slots"] = [old_slot] if old_slot in TIME_SLOTS else []
+            migrated = True
+
+    if migrated:
+        save_data(loaded)
+
+    return loaded
+
+def save_data(data):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+data = load_data()
+
+# 初始化登入狀態
+if "is_hr" not in st.session_state:
+    st.session_state.is_hr = False
+
+# --- 側邊欄：人資權限驗證與系統設定 ---
+with st.sidebar:
+    st.header("🔐 權限切換")
+    if not st.session_state.is_hr:
+        st.info("目前為「一般檢視模式」（僅供查詢班表）")
+        pwd_input = st.text_input("人資管理密碼", type="password", placeholder="請輸入管理密碼")
+        if st.button("登入人資排班模式", use_container_width=True):
+            if pwd_input == HR_PASSWORD:
+                st.session_state.is_hr = True
+                st.rerun()
+            else:
+                st.error("密碼錯誤，請重新確認。")
+    else:
+        st.success("✅ 已登入：人資管理模式")
+        if st.button("🚪 登出管理模式", use_container_width=True):
+            st.session_state.is_hr = False
+            st.rerun()
+
+        st.divider()
+        st.header("⚙️ 人員名單管理")
+        new_worker = st.text_input("新增外籍同仁姓名", placeholder="例如：瑪麗")
+        if st.button("➕ 加入名單", use_container_width=True):
+            if new_worker and new_worker not in data["workers"]:
+                data["workers"].append(new_worker)
+                save_data(data)
+                st.success(f"已新增：{new_worker}")
+                st.rerun()
+            elif new_worker in data["workers"]:
+                st.warning("該同仁已在名單中")
+
+        if data["workers"]:
+            remove_worker = st.selectbox("移除離職或調動人員", ["(請選擇)"] + data["workers"])
+            if remove_worker != "(請選擇)" and st.button("🗑️ 確認移除", use_container_width=True):
+                data["workers"].remove(remove_worker)
+                save_data(data)
+                st.rerun()
+
+        st.divider()
+        st.subheader("💾 JSON 資料備份與還原")
+        json_str = json.dumps(data, ensure_ascii=False, indent=4)
+        st.download_button(
+            label="📥 匯出排程 JSON 備份",
+            data=json_str,
+            file_name=f"schedule_backup_{date.today()}.json",
+            mime="application/json",
+            use_container_width=True
+        )
+        uploaded_file = st.file_uploader("📤 匯入 JSON 還原資料", type=["json"])
+        if uploaded_file is not None:
+            try:
+                imported_data = json.load(uploaded_file)
+                if "workers" in imported_data and "tasks" in imported_data:
+                    save_data(imported_data)
+                    st.success("資料還原成功！")
+                    st.rerun()
+                else:
+                    st.error("JSON 格式不符。")
+            except Exception as e:
+                st.error(f"讀取失敗：{e}")
+
+# --- 主畫面標題與日期選擇 ---
+st.title("👷 外籍同仁每日派工與支援調度看板")
+
+col_date, col_stat1, col_stat2 = st.columns([2, 1, 1])
+with col_date:
+    selected_date = st.date_input("📅 選擇檢視 / 派工日期", value=date.today())
+date_str = selected_date.strftime("%Y-%m-%d")
+
+# 篩選當日任務
+today_tasks = [t for t in data["tasks"] if t["date"] == date_str]
+busy_slots = sum(len(t.get("slots", [])) for t in today_tasks)
+
+col_stat1.metric("總人力人數", f"{len(data['workers'])} 人")
+col_stat2.metric("已排定時數", f"{busy_slots * 0.5:g} 小時")
+
+st.divider()
+
+# ==============================================================================
+# 第一區（全員可見）：每日人力調度狀態總覽表
+# ==============================================================================
+st.subheader(f"📊 {date_str} 人力狀態與空檔一覽表（每格 30 分鐘，08:00 - 17:30）")
+st.caption("💡 綠色「可支援」代表該時段尚未安排工作，各單位可直接申請支援（表格可左右滑動檢視全天時段）。")
+
+matrix_data = []
+for worker in data["workers"]:
+    row = {"外籍同仁": worker}
+    worker_tasks = [t for t in today_tasks if t["worker"] == worker]
+
+    for slot in TIME_SLOTS:
+        matched = [t for t in worker_tasks if slot in t.get("slots", [])]
+        if matched:
+            task = matched[0]
+            icon = "🧹" if task["type"] == "環境打掃" else "🤝"
+            row[slot] = f"{icon} {task['type']} ({task['location']})"
+        else:
+            row[slot] = "🟢 可支援"
+    matrix_data.append(row)
+
+df_board = pd.DataFrame(matrix_data)
+
+def highlight_cells(val):
+    if "🟢 可支援" in str(val):
+        return "background-color: #d4edda; color: #155724; font-weight: bold;"
+    elif "環境打掃" in str(val):
+        return "background-color: #fff3cd; color: #856404;"
+    elif "部門支援" in str(val):
+        return "background-color: #cce5ff; color: #004085;"
+    return ""
+
+if not df_board.empty:
+    st.dataframe(
+        df_board.style.map(highlight_cells, subset=TIME_SLOTS),
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("目前尚未建立外籍同仁名單。")
+
+st.divider()
+
+# ==============================================================================
+# 第二區：依權限顯示（人資顯示「排班操作＋明細管理」，一般人員僅顯示「當日任務明細」）
+# ==============================================================================
+sorted_tasks = sorted(
+    today_tasks,
+    key=lambda x: (TIME_SLOTS.index(x["slots"][0]) if x.get("slots") and x["slots"][0] in TIME_SLOTS else 999, x["worker"])
+)
+
+if st.session_state.is_hr:
+    # --- 人資管理模式：左側排班表單，右側可刪除明細 ---
+    col_form, col_list = st.columns([1.1, 1.1])
+
+    with col_form:
+        st.subheader("📝 新增工作指派 / 支援登記（人資專用）")
+
+        if not data["workers"]:
+            st.warning("請先於左側新增同仁名單。")
+        else:
+            f_worker = st.selectbox("1️⃣ 選擇指派對象", data["workers"])
+
+            occupied_slots = set()
+            for t in today_tasks:
+                if t["worker"] == f_worker:
+                    occupied_slots.update(t.get("slots", []))
+
+            st.markdown(f"**2️⃣ 點選 {f_worker} 的工作時段**（反灰代表已有工作，無法點選）：")
+
+            selected_slots = []
+            morning_slots = TIME_SLOTS[:8]   # 08:00 - 11:30 (代表 08:00-12:00)
+            afternoon_slots = TIME_SLOTS[8:] # 12:00 - 17:00 (代表 12:00-17:30)
+
+            st.caption("☀️ 上午時段 (08:00 - 12:00)")
+            cols_am = st.columns(4)
+            for i, slot in enumerate(morning_slots):
+                is_busy = slot in occupied_slots
+                if cols_am[i % 4].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_busy):
+                    selected_slots.append(slot)
+
+            st.caption("🌤️ 下午時段 (12:00 - 17:30)")
+            cols_pm = st.columns(4)
+            for i, slot in enumerate(afternoon_slots):
+                is_busy = slot in occupied_slots
+                if cols_pm[i % 4].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_busy):
+                    selected_slots.append(slot)
+
+            if selected_slots:
+                st.info(f"⏱️ 目前勾選時段：**{format_slot_range(selected_slots)}** (共 {len(selected_slots)*0.5:g} 小時)")
+
+            with st.form("assign_details_form", clear_on_submit=True):
+                f_type = st.radio("3️⃣ 任務類型", ["環境打掃", "部門支援"], horizontal=True)
+                f_dept = st.text_input("需求單位 / 申請人", placeholder="例如：製造一課 / 王領班")
+                f_location = st.text_input("作業地點與內容說明", placeholder="例如：B棟走廊清潔、包裝區支援")
+
+                submitted = st.form_submit_button("✅ 確認排入班表", use_container_width=True)
+                if submitted:
+                    if not selected_slots:
+                        st.error("請至少勾選一個工作時段！")
+                    elif not f_location:
+                        st.error("請填寫作業地點或內容說明！")
+                    else:
+                        if any(s in occupied_slots for s in selected_slots):
+                            st.error("部分勾選時段已被佔用，請重新確認。")
+                        else:
+                            new_task = {
+                                "id": datetime.now().strftime("%Y%m%d%H%M%S%f"),
+                                "date": date_str,
+                                "worker": f_worker,
+                                "slots": sorted(selected_slots, key=lambda x: TIME_SLOTS.index(x)),
+                                "type": f_type,
+                                "dept": f_dept if f_dept else "廠務管理",
+                                "location": f_location
+                            }
+                            data["tasks"].append(new_task)
+                            save_data(data)
+                            st.success("派工已成功更新！")
+                            st.rerun()
+
+    with col_list:
+        st.subheader("📋 當日已排定任務明細（可取消/釋放時段）")
+        if not sorted_tasks:
+            st.info(f"{date_str} 目前尚無任何派工紀錄。")
+        else:
+            for t in sorted_tasks:
+                time_range_text = format_slot_range(t.get("slots", []))
+                with st.container(border=True):
+                    c1, c2 = st.columns([4, 1])
+                    with c1:
+                        badge = "🧹 環境打掃" if t["type"] == "環境打掃" else "🤝 部門支援"
+                        st.markdown(f"**{time_range_text} ｜ {t['worker']}**（{badge}）")
+                        st.write(f"單位：{t['dept']} ｜ 內容：{t['location']}")
+                    with c2:
+                        if st.button("取消任務", key=f"del_{t['id']}", use_container_width=True):
+                            data["tasks"] = [item for item in data["tasks"] if item["id"] != t["id"]]
+                            save_data(data)
+                            st.rerun()
+
+else:
+    # --- 一般同仁檢視模式：僅顯示唯讀的當日任務明細 ---
+    st.subheader("📋 當日已排定任務明細")
+    if not sorted_tasks:
+        st.info(f"{date_str} 目前尚無任何派工紀錄，全員皆可支援。")
+    else:
+        for t in sorted_tasks:
+            time_range_text = format_slot_range(t.get("slots", []))
+            with st.container(border=True):
+                badge = "🧹 環境打掃" if t["type"] == "環境打掃" else "🤝 部門支援"
+                st.markdown(f"**{time_range_text} ｜ {t['worker']}**（{badge}）")
+                st.write(f"單位：{t['dept']} ｜ 內容：{t['location']}")
