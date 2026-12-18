@@ -1,9 +1,9 @@
 """
 程式名稱: check_in.py
-版本: V2.0
+版本: V3.0 (Supabase 雲端資料庫版)
 更新內容:
-1. 自動寄信時間調整: 由每日 23:00 調整為每日 20:00 (台灣時區 UTC+8)
-2. 保持執行緒版本汰換機制 (自動銷毀舊版排程執行緒)
+1. 資料庫架構升級: 由本地 SQLite (attendance.db) 全面改為 Supabase 雲端 PostgreSQL，徹底解決雲端休眠重啟資料遺失問題
+2. 保持每日 20:00 自動寄信排程 (台灣時區 UTC+8) 與執行緒版本汰換機制
 3. 保持 Email 附件標準格式 (避免 noname)
 4. 包含人員名單: OFW001(溫蒂)、OFW002(都發)、OFW003(菲娜)、采妍
 5. 台灣時區鎖定、滿 9 小時二次確認防呆、大字體看板與繁中/印尼文切換
@@ -20,22 +20,30 @@ from email import encoders
 
 import streamlit as st
 import pandas as pd
-import sqlite3
 import datetime
 import io
 import openpyxl
 import re
 from zoneinfo import ZoneInfo
+from supabase import create_client, Client
 
 # ==================== 系統常數與時區設定 ====================
-APP_VERSION = "V2.0"
+APP_VERSION = "V3.0"
 TZ_TAIPEI = ZoneInfo("Asia/Taipei")
-DB_FILE = "attendance.db"
 
 EMPLOYEES = ["OFW001(溫蒂)", "OFW002(都發)", "OFW003(菲娜)", "采妍"]
 
 def get_current_tw_datetime():
     return datetime.datetime.now(TZ_TAIPEI)
+
+# ==================== Supabase 連線初始化 ====================
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
+
+supabase = init_supabase()
 
 # ==================== 多語系字典 (雙語對照) ====================
 TRANSLATIONS = {
@@ -66,7 +74,7 @@ TRANSLATIONS = {
         "clock_out": "🔴 下班 (Pulang)",
         "clock_in_success": "上班打卡成功！時間",
         "clock_out_success": "下班打卡成功！時間",
-        "auto_record_hint": "⚡ 點擊按鈕將自動記錄當前電腦時間",
+        "auto_record_hint": "⚡ 點擊按鈕將自動記錄當前台灣時間",
         "today_records": "📋 當日出勤狀態看板",
         "card_clock_in": "🟢 上班時間 (Masuk)",
         "card_clock_out": "🔴 下班時間 (Pulang)",
@@ -127,7 +135,7 @@ TRANSLATIONS = {
         "clock_out": "🔴 Pulang (Clock-Out)",
         "clock_in_success": "Absensi Masuk Berhasil! Waktu",
         "clock_out_success": "Absensi Pulang Berhasil! Waktu",
-        "auto_record_hint": "⚡ Tombol akan mencatat waktu komputer saat ini",
+        "auto_record_hint": "⚡ Tombol akan mencatat waktu Taiwan saat ini",
         "today_records": "📋 Papan Status Kehadiran Hari Ini",
         "card_clock_in": "🟢 Jam Masuk (Clock-In)",
         "card_clock_out": "🔴 Jam Pulang (Clock-Out)",
@@ -248,82 +256,63 @@ def get_work_duration_minutes(in_time_str, out_time_str):
 def is_work_duration_sufficient(in_time_str, out_time_str):
     return get_work_duration_minutes(in_time_str, out_time_str) >= (9 * 60)
 
-# ==================== 資料庫操作 ====================
-def get_db_connection():
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS punch_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            emp_id TEXT NOT NULL,
-            date TEXT NOT NULL,       -- YYYY/MM/DD
-            time TEXT NOT NULL,       -- HH:MM
-            type TEXT NOT NULL,       -- 上班 / 下班
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-init_db()
+# ==================== Supabase 資料庫操作 ====================
+def _records_to_df(data_list):
+    """將 Supabase 回傳的 list 轉換為統一結構的 DataFrame"""
+    cols = ["id", "emp_id", "date", "time", "type"]
+    if not data_list:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(data_list)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = None
+    return df[cols]
 
 def add_record(emp_id, date_str, time_str, punch_type):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO punch_records (emp_id, date, time, type) VALUES (?, ?, ?, ?)",
-        (emp_id, date_str, time_str, punch_type)
-    )
-    conn.commit()
-    conn.close()
+    supabase.table("punch_records").insert({
+        "emp_id": emp_id,
+        "date": date_str,
+        "time": time_str,
+        "type": punch_type
+    }).execute()
 
 def get_emp_records_by_date(emp_id, date_str):
-    conn = get_db_connection()
-    df = pd.read_sql_query(
-        "SELECT id, emp_id, date, time, type FROM punch_records WHERE emp_id = ? AND date = ? ORDER BY time ASC",
-        conn, params=(emp_id, date_str)
+    res = (
+        supabase.table("punch_records")
+        .select("id, emp_id, date, time, type")
+        .eq("emp_id", emp_id)
+        .eq("date", date_str)
+        .order("time", desc=False)
+        .execute()
     )
-    conn.close()
-    return df
+    return _records_to_df(res.data)
 
 def get_all_records_by_date(date_str):
-    conn = get_db_connection()
-    df = pd.read_sql_query(
-        "SELECT id, emp_id, date, time, type FROM punch_records WHERE date = ? ORDER BY emp_id ASC, time ASC",
-        conn, params=(date_str,)
+    res = (
+        supabase.table("punch_records")
+        .select("id, emp_id, date, time, type")
+        .eq("date", date_str)
+        .order("emp_id", desc=False)
+        .order("time", desc=False)
+        .execute()
     )
-    conn.close()
-    return df
+    return _records_to_df(res.data)
 
 def get_all_records(start_date=None, end_date=None):
-    conn = get_db_connection()
+    query = supabase.table("punch_records").select("id, emp_id, date, time, type")
     if start_date and end_date:
-        query = "SELECT id, emp_id, date, time, type FROM punch_records WHERE date BETWEEN ? AND ? ORDER BY date ASC, time ASC"
-        df = pd.read_sql_query(query, conn, params=(start_date, end_date))
-    else:
-        query = "SELECT id, emp_id, date, time, type FROM punch_records ORDER BY date ASC, time ASC"
-        df = pd.read_sql_query(query, conn)
-    conn.close()
-    return df
+        query = query.gte("date", start_date).lte("date", end_date)
+    res = query.order("date", desc=False).order("time", desc=False).execute()
+    return _records_to_df(res.data)
 
 def update_record(record_id, new_time, new_type):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE punch_records SET time = ?, type = ? WHERE id = ?", (new_time, new_type, record_id))
-    conn.commit()
-    conn.close()
+    supabase.table("punch_records").update({
+        "time": new_time,
+        "type": new_type
+    }).eq("id", int(record_id)).execute()
 
 def delete_record(record_id):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM punch_records WHERE id = ?", (record_id,))
-    conn.commit()
-    conn.close()
+    supabase.table("punch_records").delete().eq("id", int(record_id)).execute()
 
 # ==================== Excel 產生核心函數 ====================
 def generate_excel_export(df_records):
@@ -424,7 +413,6 @@ def auto_send_daily_email():
 def background_scheduler(current_ver):
     last_exported_date = None
     while True:
-        # 若系統版本已更新，舊執行緒自動退出循環結束生命週期
         if current_ver != ACTIVE_SCHEDULER_VERSION:
             print(f"舊版排程執行緒 ({current_ver}) 自動停止退出。")
             break
@@ -432,7 +420,6 @@ def background_scheduler(current_ver):
         now = datetime.datetime.now(TZ_TAIPEI)
         today_str = now.strftime("%Y/%m/%d")
         
-        # 觸發條件：抵達 20:00 且當天尚未寄出
         if now.hour == 20 and now.minute == 0 and last_exported_date != today_str:
             try:
                 auto_send_daily_email()
@@ -448,7 +435,6 @@ def start_email_scheduler(version_tag):
     thread.start()
     return True
 
-# 透過版本標記強制刷新背景排程
 start_email_scheduler(APP_VERSION)
 
 # ==================== 側邊欄：日期選擇、語系與匯出 ====================
@@ -515,7 +501,6 @@ with st.sidebar:
 
     st.markdown("---")
     
-    # 立即手動寄送 Email 按鈕
     if st.button(t("btn_send_email"), use_container_width=True, type="primary"):
         try:
             with st.spinner("正在發送郵件..."):
