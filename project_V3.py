@@ -18,13 +18,17 @@ def init_supabase() -> Client:
 
 supabase = init_supabase()
 
-# 30 分鐘時段設定 (08:00 ~ 17:30，每格代表該時間起算 30 分鐘，17:00 即為 17:00-17:30)
+# 30 分鐘時段設定 (08:00 ~ 22:00，每格代表該時間起算 30 分鐘，21:30 即為 21:30-22:00)
 TIME_SLOTS = [
     "08:00", "08:30", "09:00", "09:30", "10:00", "10:30",
     "11:00", "11:30", "12:00", "12:30", "13:00", "13:30",
     "14:00", "14:30", "15:00", "15:30", "16:00", "16:30",
-    "17:00","17:30"
+    "17:00", "17:30", "18:00", "18:30", "19:00", "19:30",
+    "20:00", "20:30", "21:00", "21:30"
 ]
+
+# ☕ 休息時間設定 (12:30 - 13:30 不可 Booking)
+BREAK_SLOTS = ["12:30", "13:00"]
 
 # 輔助函式：將連續的 30 分鐘時段合併顯示為起訖時間
 def format_slot_range(slots):
@@ -137,11 +141,9 @@ with st.sidebar:
             try:
                 imported_data = json.load(uploaded_file)
                 if "workers" in imported_data and "tasks" in imported_data:
-                    # 寫入不存在的人員
                     for w in imported_data["workers"]:
                         if w not in workers_list:
                             supabase.table("workers").insert({"name": w}).execute()
-                    # 寫入任務（upsert 避免主鍵衝突）
                     if imported_data["tasks"]:
                         supabase.table("tasks").upsert(imported_data["tasks"]).execute()
                     st.success("資料已成功同步至雲端資料庫！")
@@ -171,8 +173,8 @@ st.divider()
 # ==============================================================================
 # 第一區（全員可見）：每日人力調度狀態總覽表
 # ==============================================================================
-st.subheader(f"📊 {date_str} 人力狀態與空檔一覽表（每格 30 分鐘，08:00 - 17:30）")
-st.caption("💡 綠色「可支援」代表該時段尚未安排工作，各單位可直接申請支援（表格可左右滑動檢視全天時段）。")
+st.subheader(f"📊 {date_str} 人力狀態與空檔一覽表（08:00 - 22:00，12:30 - 13:30 休息）")
+st.caption("💡 綠色「可支援」代表該時段尚未安排工作，灰色「休息時間」不開放排班（表格可左右滑動檢視全天時段）。")
 
 matrix_data = []
 for worker in workers_list:
@@ -180,13 +182,16 @@ for worker in workers_list:
     worker_tasks = [t for t in today_tasks if t["worker"] == worker]
 
     for slot in TIME_SLOTS:
-        matched = [t for t in worker_tasks if slot in t.get("slots", [])]
-        if matched:
-            task = matched[0]
-            icon = "🧹" if task["type"] == "環境打掃" else "🤝"
-            row[slot] = f"{icon} {task['type']} ({task['location']})"
+        if slot in BREAK_SLOTS:
+            row[slot] = "☕ 休息時間"
         else:
-            row[slot] = "🟢 可支援"
+            matched = [t for t in worker_tasks if slot in t.get("slots", [])]
+            if matched:
+                task = matched[0]
+                icon = "🧹" if task["type"] == "環境打掃" else "🤝"
+                row[slot] = f"{icon} {task['type']} ({task['location']})"
+            else:
+                row[slot] = "🟢 可支援"
     matrix_data.append(row)
 
 df_board = pd.DataFrame(matrix_data)
@@ -194,6 +199,8 @@ df_board = pd.DataFrame(matrix_data)
 def highlight_cells(val):
     if "🟢 可支援" in str(val):
         return "background-color: #d4edda; color: #155724; font-weight: bold;"
+    elif "☕ 休息時間" in str(val):
+        return "background-color: #e9ecef; color: #6c757d;"
     elif "環境打掃" in str(val):
         return "background-color: #fff3cd; color: #856404;"
     elif "部門支援" in str(val):
@@ -220,7 +227,7 @@ sorted_tasks = sorted(
 )
 
 if st.session_state.is_hr:
-    col_form, col_list = st.columns([1.1, 1.1])
+    col_form, col_list = st.columns([1.2, 1.0])
 
     with col_form:
         st.subheader("📝 新增工作指派 / 支援登記（人資專用）")
@@ -235,24 +242,34 @@ if st.session_state.is_hr:
                 if t["worker"] == f_worker:
                     occupied_slots.update(t.get("slots", []))
 
-            st.markdown(f"**2️⃣ 點選 {f_worker} 的工作時段**（反灰代表已有工作，無法點選）：")
+            st.markdown(f"**2️⃣ 點選 {f_worker} 的工作時段**（反灰代表已有工作或休息時間，無法點選）：")
 
             selected_slots = []
-            morning_slots = TIME_SLOTS[:8]   # 08:00 - 11:30
-            afternoon_slots = TIME_SLOTS[8:] # 12:00 - 17:00
+            morning_slots = TIME_SLOTS[:9]     # 08:00 - 12:00 (代表 08:00-12:30)
+            afternoon_slots = TIME_SLOTS[9:19] # 12:30 - 17:00 (代表 12:30-17:30，含 12:30-13:30 休息)
+            evening_slots = TIME_SLOTS[19:]    # 17:30 - 21:30 (代表 17:30-22:00)
 
-            st.caption("☀️ 上午時段 (08:00 - 12:00)")
-            cols_am = st.columns(4)
+            st.caption("☀️ 上午時段 (08:00 - 12:30)")
+            cols_am = st.columns(5)
             for i, slot in enumerate(morning_slots):
-                is_busy = slot in occupied_slots
-                if cols_am[i % 4].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_busy):
+                is_disabled = (slot in occupied_slots) or (slot in BREAK_SLOTS)
+                if cols_am[i % 5].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_disabled):
                     selected_slots.append(slot)
 
-            st.caption("🌤️ 下午時段 (12:00 - 17:30)")
-            cols_pm = st.columns(4)
+            st.caption("🌤️ 下午時段 (12:30 - 17:30，12:30-13:30 休息不可選)")
+            cols_pm = st.columns(5)
             for i, slot in enumerate(afternoon_slots):
-                is_busy = slot in occupied_slots
-                if cols_pm[i % 4].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_busy):
+                is_break = slot in BREAK_SLOTS
+                is_disabled = (slot in occupied_slots) or is_break
+                label = f"{slot}(休)" if is_break else slot
+                if cols_pm[i % 5].checkbox(label, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_disabled):
+                    selected_slots.append(slot)
+
+            st.caption("🌙 晚間 / 加班時段 (17:30 - 22:00)")
+            cols_ev = st.columns(5)
+            for i, slot in enumerate(evening_slots):
+                is_disabled = (slot in occupied_slots) or (slot in BREAK_SLOTS)
+                if cols_ev[i % 5].checkbox(slot, key=f"cb_{f_worker}_{date_str}_{slot}", disabled=is_disabled):
                     selected_slots.append(slot)
 
             if selected_slots:
@@ -267,10 +284,11 @@ if st.session_state.is_hr:
                 if submitted:
                     if not selected_slots:
                         st.error("請至少勾選一個工作時段！")
+                    elif any(s in BREAK_SLOTS for s in selected_slots):
+                        st.error("12:30 - 13:30 為休息時間，不可排班！")
                     elif not f_location:
                         st.error("請填寫作業地點或內容說明！")
                     else:
-                        # 寫入前即時向資料庫再查一次，防止多人同時操作衝突
                         latest_tasks = get_tasks_by_date(date_str)
                         latest_occupied = set()
                         for t in latest_tasks:
